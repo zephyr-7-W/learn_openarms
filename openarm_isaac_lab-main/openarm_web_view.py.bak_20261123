@@ -1,0 +1,63 @@
+import argparse
+import torch
+import gymnasium as gym
+
+from isaaclab.app import AppLauncher
+
+parser = argparse.ArgumentParser()
+AppLauncher.add_app_launcher_args(parser)
+
+args = parser.parse_args([
+    "--headless",
+    "--livestream", "1",
+    "--device", "cuda:0",
+])
+
+app_launcher = AppLauncher(args)
+simulation_app = app_launcher.app
+
+import isaaclab_tasks
+import openarm.tasks
+
+from openarm.tasks.manager_based.openarm_manipulation.unimanual.reach.config.joint_pos_env_cfg import (
+    OpenArmReachEnvCfg_PLAY,
+)
+
+def main():
+    task_name = "Isaac-Reach-OpenArm-Play-v0"
+
+    print("Creating OpenArm environment...", flush=True)
+
+    env_cfg = OpenArmReachEnvCfg_PLAY()
+    env_cfg.scene.num_envs = 1
+    env_cfg.sim.device = "cuda:0"
+
+    env = gym.make(task_name, cfg=env_cfg)
+
+    print("OpenArm environment created.", flush=True)
+    print("Number of environments:", env.unwrapped.num_envs, flush=True)
+    print("Action dimension:", env.unwrapped.action_manager.total_action_dim, flush=True)
+
+    env.reset()
+
+    actions = torch.zeros(
+        (
+            env.unwrapped.num_envs,
+            env.unwrapped.action_manager.total_action_dim,
+        ),
+        device=env.unwrapped.device,
+    )
+
+    print("OPENARM WEB VIEW STARTED", flush=True)
+
+    while simulation_app.is_running():
+        with torch.inference_mode():
+            env.step(actions)
+
+    env.close()
+
+
+try:
+    main()
+finally:
+    simulation_app.close()

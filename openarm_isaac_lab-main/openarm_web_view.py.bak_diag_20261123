@@ -1,0 +1,244 @@
+import argparse
+import json
+import math
+import socket
+import threading
+
+import torch
+import gymnasium as gym
+
+from isaaclab.app import AppLauncher
+
+
+TCP_HOST = "127.0.0.1"
+TCP_PORT = 8765
+
+
+parser = argparse.ArgumentParser()
+AppLauncher.add_app_launcher_args(parser)
+
+args = parser.parse_args([
+    "--headless",
+    "--livestream", "1",
+    "--device", "cuda:0",
+])
+
+app_launcher = AppLauncher(args)
+simulation_app = app_launcher.app
+
+import isaaclab_tasks
+import openarm.tasks
+
+from openarm.tasks.manager_based.openarm_manipulation.unimanual.reach.config.joint_pos_env_cfg import (
+    OpenArmReachEnvCfg_PLAY,
+)
+
+
+def tcp_server(joint_limits, targets, targets_lock, stop_event):
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind((TCP_HOST, TCP_PORT))
+    server.listen(8)
+    server.settimeout(0.5)
+
+    print(
+        f"TCP_CONTROL_LISTENING {TCP_HOST}:{TCP_PORT}",
+        flush=True,
+    )
+
+    try:
+        while not stop_event.is_set():
+            try:
+                conn, address = server.accept()
+            except socket.timeout:
+                continue
+
+            with conn:
+                conn.settimeout(2.0)
+
+                try:
+                    stream = conn.makefile("r", encoding="utf-8")
+                    line = stream.readline()
+
+                    if not line:
+                        continue
+
+                    request = json.loads(line)
+
+                    joint_name = request.get("joint")
+                    angle_deg = request.get("angle_deg")
+
+                    if joint_name not in joint_limits:
+                        response = {
+                            "ok": False,
+                            "error": "Unknown joint name",
+                        }
+                    elif (
+                        isinstance(angle_deg, bool)
+                        or not isinstance(angle_deg, (int, float))
+                        or not math.isfinite(angle_deg)
+                    ):
+                        response = {
+                            "ok": False,
+                            "error": "angle_deg must be a finite number",
+                        }
+                    else:
+                        lower_deg, upper_deg = joint_limits[joint_name]
+
+                        if not lower_deg <= angle_deg <= upper_deg:
+                            response = {
+                                "ok": False,
+                                "error": "Target angle is outside joint limits",
+                                "min_deg": lower_deg,
+                                "max_deg": upper_deg,
+                            }
+                        else:
+                            with targets_lock:
+                                targets[joint_name] = math.radians(
+                                    float(angle_deg)
+                                )
+
+                            response = {
+                                "ok": True,
+                                "joint": joint_name,
+                                "angle_deg": float(angle_deg),
+                            }
+
+                    conn.sendall(
+                        (json.dumps(response) + "\n").encode("utf-8")
+                    )
+
+                except Exception as exc:
+                    response = {
+                        "ok": False,
+                        "error": str(exc),
+                    }
+                    try:
+                        conn.sendall(
+                            (json.dumps(response) + "\n").encode("utf-8")
+                        )
+                    except OSError:
+                        pass
+
+    finally:
+        server.close()
+        print("TCP_CONTROL_STOPPED", flush=True)
+
+
+def main():
+    task_name = "Isaac-Reach-OpenArm-Play-v0"
+
+    print("Creating OpenArm environment...", flush=True)
+
+    env_cfg = OpenArmReachEnvCfg_PLAY()
+    env_cfg.scene.num_envs = 1
+    env_cfg.sim.device = "cuda:0"
+
+    env = gym.make(task_name, cfg=env_cfg)
+    env.reset()
+
+    unwrapped = env.unwrapped
+    action_manager = unwrapped.action_manager
+    action_term = action_manager.get_term("arm_action")
+
+    joint_names = list(action_term._joint_names)
+    scale_values = action_term._scale[0].detach().cpu().tolist()
+    offset_values = action_term._offset[0].detach().cpu().tolist()
+
+    if action_term._clip is None:
+        raise RuntimeError("arm_action has no joint position limits")
+
+    clip_values = action_term._clip[0].detach().cpu().tolist()
+
+    if len(joint_names) != 7:
+        raise RuntimeError(
+            f"Expected 7 arm joints, got {len(joint_names)}"
+        )
+
+    if action_manager.total_action_dim != 7:
+        raise RuntimeError(
+            f"Expected action dimension 7, "
+            f"got {action_manager.total_action_dim}"
+        )
+
+    joint_limits = {}
+
+    print("===== RUNTIME ARM ACTION =====", flush=True)
+
+    for index, name in enumerate(joint_names):
+        scale = float(scale_values[index])
+        offset = float(offset_values[index])
+        lower_rad = float(clip_values[index][0])
+        upper_rad = float(clip_values[index][1])
+
+        if abs(scale) < 1e-9:
+            raise RuntimeError(f"Invalid action scale for {name}")
+
+        joint_limits[name] = (
+            math.degrees(lower_rad),
+            math.degrees(upper_rad),
+        )
+
+        print(
+            f"{index}: {name}, "
+            f"scale={scale:.4f}, "
+            f"offset_rad={offset:.6f}, "
+            f"limit_deg=({joint_limits[name][0]:.2f}, "
+            f"{joint_limits[name][1]:.2f})",
+            flush=True,
+        )
+
+    print("===== ACTION CONFIGURATION =====", flush=True)
+    print(
+        f"num_envs={unwrapped.num_envs}, "
+        f"action_dim={action_manager.total_action_dim}",
+        flush=True,
+    )
+
+    actions = torch.zeros(
+        (unwrapped.num_envs, action_manager.total_action_dim),
+        device=unwrapped.device,
+    )
+
+    targets = {
+        name: float(offset_values[index])
+        for index, name in enumerate(joint_names)
+    }
+
+    targets_lock = threading.Lock()
+    stop_event = threading.Event()
+
+    server_thread = threading.Thread(
+        target=tcp_server,
+        args=(joint_limits, targets, targets_lock, stop_event),
+        daemon=True,
+    )
+    server_thread.start()
+
+    print("OPENARM WEB VIEW STARTED", flush=True)
+
+    try:
+        while simulation_app.is_running():
+            with torch.inference_mode():
+                with targets_lock:
+                    current_targets = targets.copy()
+
+                for index, name in enumerate(joint_names):
+                    scale = float(scale_values[index])
+                    offset = float(offset_values[index])
+                    target = current_targets[name]
+
+                    actions[0, index] = (target - offset) / scale
+
+                env.step(actions)
+
+    finally:
+        stop_event.set()
+        server_thread.join(timeout=2.0)
+        env.close()
+
+
+try:
+    main()
+finally:
+    simulation_app.close()

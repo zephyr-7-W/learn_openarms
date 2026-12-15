@@ -1,0 +1,1046 @@
+"""Feedback-based Cartesian pick/place demo for the OpenArm USD scene.
+
+Run test/10_GRASP_DEMO_SCENE_CREATED.py first, then execute this file in the
+Isaac Sim Script Editor and press Play. The arm motion is computed online with
+a damped-least-squares Jacobian from the USD revolute-joint frames. The tool
+orientation is captured at startup and held through the waypoints.
+
+Arm drive targets pass through velocity and acceleration limits before being
+sent to PhysX, including Cartesian IK moves and the PREGRASP/HOME joint moves.
+
+Initialization estimates TOOL_OFFSET_IN_LINK7_M from the two finger-link
+bounds so the controlled point is near the gripper center. Inspect the printed
+estimate and calibrate it if needed. This script is an educational demo, not a
+collision-aware planner. It does not modify the existing joint-space scripts.
+"""
+
+import builtins
+import time
+
+import numpy as np
+import omni
+import omni.kit.app
+import omni.timeline
+import omni.usd
+from pxr import Gf, PhysxSchema, Sdf, Usd, UsdGeom, UsdPhysics
+
+
+ARM_ROOT = "/openarm"
+JOINT_NAMES = ["openarm_joint%d" % i for i in range(1, 8)]
+JOINT_PATHS = [ARM_ROOT + "/joints/" + name for name in JOINT_NAMES]
+GRIPPER_NAME = "openarm_finger_joint1"
+GRIPPER_PATH = ARM_ROOT + "/joints/" + GRIPPER_NAME
+TABLE_PATH = "/World/GraspDemo/Table"
+CUBE_PATH = "/World/GraspDemo/GraspCube"
+
+# The controlled point equals link7's origin plus this local offset. When
+# enabled, initialization estimates it from the world-space bounds of the two
+# finger-link subtrees. The result is printed so it can be checked/calibrated.
+TOOL_OFFSET_IN_LINK7_M = np.array([0.0, 0.0, 0.0], dtype=float)
+AUTO_ESTIMATE_TOOL_OFFSET = True
+
+# Cartesian targets in world coordinates. Grasp is aligned to the cube center;
+# place XY follows the already validated destination from the prior demo.
+PREGRASP_HEIGHT_M = 0.12
+PLACE_XY_M = (0.477, 0.121)
+PLACE_APPROACH_HEIGHT_M = 0.12
+CUBE_SIZE_M = 0.04
+# The TCP is the estimated center of the finger links, not the cube center.
+# Keep it above the cube center so the finger tips have clearance from the table.
+GRASP_TCP_ABOVE_CUBE_CENTER_M = 0.01
+PREGRASP_DEG = np.array([-0.030, 0.062, 0.051, 67.715, 0.035, 0.265, -62.001], dtype=float)
+HOME_DEG = np.array([90.0, 0.0, -90.0, 90.0, 0.0, 0.0, 0.0], dtype=float)
+ALIGN_PREGRASP_SECONDS = 6.0
+STARTUP_HOLD_SECONDS = 0.5
+STARTUP_STABLE_FRAMES_REQUIRED = 30
+STARTUP_SETTLE_TIMEOUT_SECONDS = 5.0
+STARTUP_POSITION_TOLERANCE_DEG = 0.25
+STARTUP_VELOCITY_TOLERANCE_DEG_S = 0.5
+JOINT_POSITION_TOLERANCE_DEG = 1.5
+JOINT_VELOCITY_TOLERANCE_DEG_S = 4.0
+
+OPEN_POSITION_M = 0.043
+CLOSE_POSITION_M = 0.001
+# Limit how quickly the drive target moves, regardless of the USD drive gain.
+GRIPPER_OPEN_TARGET_RATE_M_S = 0.012
+GRIPPER_CLOSE_TARGET_RATE_M_S = 0.040
+INITIAL_GRIPPER_POSITION_M = CLOSE_POSITION_M
+GRIPPER_VELOCITY_TOL_M_S = 0.01
+GRIPPER_STABLE_FRAMES = 12
+CLOSE_TIMEOUT_SECONDS = 4.0
+OPEN_TIMEOUT_SECONDS = 8.0
+
+POSITION_TOLERANCE_M = 0.008
+ORIENTATION_TOLERANCE_RAD = 0.10
+STABLE_FRAMES_REQUIRED = 15
+MAX_JOINT_STEP_RAD = 0.025
+# Joint-space command limits applied after IK and during joint-space moves.
+# These limit the commanded trajectory; tune them to the robot and payload.
+# 1.5 rad/s matches the prior MAX_JOINT_STEP_RAD at a 60 Hz update rate;
+# acceleration remains bounded so the target ramps up instead of stepping.
+MAX_JOINT_VELOCITY_RAD_S = 1.50
+MAX_JOINT_ACCELERATION_RAD_S2 = 3.00
+# Correct command tracking lag without discarding the accumulated trajectory.
+JOINT_COMMAND_TRACKING_GAIN = 0.25
+JOINT_TRANSITION_EXTRA_TIMEOUT_SECONDS = 60.0
+CARTESIAN_REFERENCE_SPEED_M_S = 0.08
+CARTESIAN_MIN_SEGMENT_SECONDS = 2.0
+DAMPING = 0.08
+ROTATION_WEIGHT_M_PER_RAD = 0.15
+MAX_WAYPOINT_SECONDS = 90.0
+PLACE_WAYPOINT_TIMEOUT_SECONDS = 150.0
+PLACE_SETTLE_SECONDS = 1.0
+RELEASE_SETTLE_SECONDS = 1.0
+RELEASE_CLEARANCE_M = 0.03
+GRASP_VERIFY_SECONDS = 0.6
+CONTACT_VERIFY_TIMEOUT_SECONDS = 1.5
+CONTACT_STABLE_FRAMES_REQUIRED = 6
+MIN_CUBE_LIFT_M = 0.025
+MAX_PLACE_DRIFT_M = 0.02
+MIN_START_TCP_CLEARANCE_M = 0.08
+
+
+_old = getattr(builtins, "_openarm_cartesian_pick_place_subscription", None)
+if _old is not None:
+    _old.unsubscribe()
+    builtins._openarm_cartesian_pick_place_subscription = None
+
+state = {
+    "phase": "wait_for_play",
+    "subscription": None,
+    "finished": False,
+    "robot": None,
+    "joint_indices": None,
+    "joint_command_position": None,
+    "joint_command_velocity": None,
+    "gripper_index": None,
+    "drives": None,
+    "gripper_attr": None,
+    "gripper_target_position": None,
+    "control_dt": 1.0 / 60.0,
+    "startup_stable_frames": 0,
+    "startup_last_report_time": 0.0,
+    "gripper_contact_sensors": {},
+    "contact_sensor_interface": None,
+    "contact_sensor_prepare_error": None,
+    "contact_stable_frames": 0,
+    "last_contact_report_time": 0.0,
+    "joint_prims": None,
+    "tool_body_path": None,
+    "start_position": None,
+    "start_rotation": None,
+    "phase_target_position": None,
+    "phase_target_rotation": None,
+    "phase_start_position": None,
+    "phase_start_rotation": None,
+    "cartesian_segment_duration": CARTESIAN_MIN_SEGMENT_SECONDS,
+    "phase_time": 0.0,
+    "stable_frames": 0,
+    "last_time": None,
+    "last_report_time": 0.0,
+    "cube_initial_position": None,
+    "cube_start_z": None,
+    "cube_max_lift_z": None,
+    "table_min": None,
+    "table_max": None,
+    "release_sample": None,
+    "release_clearance_attempted": False,
+    "gripper_stable_frames": 0,
+    "align_start_deg": None,
+    "align_target_deg": None,
+    "last_joint_report_time": 0.0,
+    "orientation_weight": ROTATION_WEIGHT_M_PER_RAD,
+    "orientation_tolerance": ORIENTATION_TOLERANCE_RAD,
+    "position_tolerance": POSITION_TOLERANCE_M,
+    "waypoint_timeout": MAX_WAYPOINT_SECONDS,
+}
+
+
+def _vec3(value):
+    return np.array([float(value[0]), float(value[1]), float(value[2])], dtype=float)
+
+
+def _normalize(value):
+    norm = float(np.linalg.norm(value))
+    if norm < 1.0e-10:
+        raise RuntimeError("Encountered a zero-length vector while building the Jacobian.")
+    return value / norm
+
+
+def _world_transform(prim_path):
+    stage = omni.usd.get_context().get_stage()
+    prim = stage.GetPrimAtPath(prim_path)
+    if not prim.IsValid():
+        raise RuntimeError("Missing prim: " + prim_path)
+    return UsdGeom.XformCache(Usd.TimeCode.Default()).GetLocalToWorldTransform(prim)
+
+
+def _world_position(prim_path):
+    matrix = _world_transform(prim_path)
+    return _vec3(matrix.ExtractTranslation())
+
+
+def _set_gripper_target(target_position):
+    """Slew the finger drive target toward its endpoint at a limited rate."""
+    target_position = float(target_position)
+    current = float(state["gripper_target_position"])
+    dt = min(max(float(state["control_dt"]), 0.0), 0.05)
+    rate = GRIPPER_OPEN_TARGET_RATE_M_S if target_position > current else GRIPPER_CLOSE_TARGET_RATE_M_S
+    max_step = rate * dt
+    delta = target_position - current
+    if abs(delta) > max_step:
+        target_position = current + np.sign(delta) * max_step
+    state["gripper_target_position"] = target_position
+    state["gripper_attr"].Set(target_position)
+
+
+def _sync_joint_trajectory_to_measurement():
+    """Start the next trajectory from measured joint velocity."""
+    actual_position = np.asarray(
+        state["robot"].get_joint_positions(state["joint_indices"]), dtype=float
+    )
+    actual_velocity = np.asarray(
+        state["robot"].get_joint_velocities(), dtype=float
+    )[state["joint_indices"]]
+    state["joint_command_position"] = actual_position.copy()
+    state["joint_command_velocity"] = np.clip(
+        actual_velocity, -MAX_JOINT_VELOCITY_RAD_S, MAX_JOINT_VELOCITY_RAD_S
+    )
+
+
+def _advance_joint_command(target_position, dt):
+    """Advance a continuous command position under joint speed/acceleration limits."""
+    dt = min(max(float(dt), 1.0e-4), 0.05)
+    target_position = np.asarray(target_position, dtype=float)
+    desired_velocity = (target_position - state["joint_command_position"]) / dt
+    limited_velocity = _limit_joint_velocity(desired_velocity, dt)
+    state["joint_command_position"] += limited_velocity * dt
+    return state["joint_command_position"].copy()
+
+
+def _limit_joint_velocity(desired_velocity, dt):
+    """Apply per-joint velocity and acceleration limits to a desired velocity."""
+    dt = min(max(float(dt), 1.0e-4), 0.05)
+    desired_velocity = np.clip(
+        np.asarray(desired_velocity, dtype=float),
+        -MAX_JOINT_VELOCITY_RAD_S,
+        MAX_JOINT_VELOCITY_RAD_S,
+    )
+    previous = state["joint_command_velocity"]
+    max_delta_v = MAX_JOINT_ACCELERATION_RAD_S2 * dt
+    limited = previous + np.clip(desired_velocity - previous, -max_delta_v, max_delta_v)
+    limited = np.clip(limited, -MAX_JOINT_VELOCITY_RAD_S, MAX_JOINT_VELOCITY_RAD_S)
+    state["joint_command_velocity"] = limited
+    return limited
+
+
+def _rotation_matrix(matrix):
+    # Gf uses row-vector transforms; transpose its basis for NumPy column vectors.
+    return np.array([[float(matrix[j][i]) for j in range(3)] for i in range(3)], dtype=float)
+
+
+def _interpolate_rotation(start, end, amount):
+    """Interpolate two rotation matrices along the shortest axis-angle arc."""
+    relative = start.T @ end
+    cosine = float(np.clip((np.trace(relative) - 1.0) * 0.5, -1.0, 1.0))
+    angle = float(np.arccos(cosine))
+    if angle < 1.0e-7:
+        return start.copy()
+    if abs(np.sin(angle)) < 1.0e-6:
+        # Near 180 degrees, use the diagonal terms for a numerically stable axis.
+        axis = np.sqrt(np.maximum((np.diag(relative) + 1.0) * 0.5, 0.0))
+        axis[1] = np.copysign(axis[1], relative[0, 1] + relative[1, 0])
+        axis[2] = np.copysign(axis[2], relative[0, 2] + relative[2, 0])
+    else:
+        axis = np.array([
+            relative[2, 1] - relative[1, 2],
+            relative[0, 2] - relative[2, 0],
+            relative[1, 0] - relative[0, 1],
+        ], dtype=float) / (2.0 * np.sin(angle))
+    axis = _normalize(axis)
+    scaled_angle = angle * float(np.clip(amount, 0.0, 1.0))
+    x, y, z = axis
+    skew = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+    step = np.eye(3) + np.sin(scaled_angle) * skew + (1.0 - np.cos(scaled_angle)) * (skew @ skew)
+    return start @ step
+
+
+def _rotation_error(target, current):
+    return 0.5 * (
+        np.cross(current[:, 0], target[:, 0])
+        + np.cross(current[:, 1], target[:, 1])
+        + np.cross(current[:, 2], target[:, 2])
+    )
+
+
+def _joint_world_axis_and_origin(joint_prim):
+    rel0 = joint_prim.GetRelationship("physics:body0")
+    bodies = rel0.GetTargets() if rel0 else []
+    if not bodies:
+        raise RuntimeError("Joint has no physics:body0: " + str(joint_prim.GetPath()))
+    body_matrix = _world_transform(str(bodies[0]))
+
+    joint_api = UsdPhysics.RevoluteJoint(joint_prim)
+    axis_value = joint_api.GetAxisAttr().Get()
+    if isinstance(axis_value, str):
+        axis_map = {
+            "X": np.array([1.0, 0.0, 0.0]),
+            "Y": np.array([0.0, 1.0, 0.0]),
+            "Z": np.array([0.0, 0.0, 1.0]),
+        }
+        axis_token = axis_value.upper()
+        if axis_token not in axis_map:
+            raise RuntimeError("Unsupported revolute joint axis: " + axis_value)
+        axis_local = axis_map[axis_token]
+    else:
+        axis_local = _vec3(axis_value)
+
+    local_pos = joint_api.GetLocalPos0Attr().Get()
+    local_rot = joint_api.GetLocalRot0Attr().Get()
+    if local_pos is None or local_rot is None:
+        raise RuntimeError("Incomplete joint frame: " + str(joint_prim.GetPath()))
+    rotated_axis = local_rot.Transform(Gf.Vec3f(*axis_local.tolist()))
+    world_axis = _normalize(_vec3(body_matrix.TransformDir(rotated_axis)))
+    world_origin = _vec3(body_matrix.Transform(Gf.Vec3d(*_vec3(local_pos).tolist())))
+    return world_axis, world_origin
+
+
+def _tool_pose():
+    matrix = _world_transform(state["tool_body_path"])
+    offset = Gf.Vec3d(*TOOL_OFFSET_IN_LINK7_M.tolist())
+    return _vec3(matrix.Transform(offset)), _rotation_matrix(matrix)
+
+
+def _estimate_tool_offset_from_fingers(stage):
+    """Estimate the gripper center using the two finger-link world bounds."""
+    global TOOL_OFFSET_IN_LINK7_M
+    finger_centers = []
+    for finger_name in ("openarm_finger_joint1", "openarm_finger_joint2"):
+        path = ARM_ROOT + "/joints/" + finger_name
+        joint_prim = stage.GetPrimAtPath(path)
+        if not joint_prim.IsValid():
+            raise RuntimeError("Cannot estimate TCP: finger joint missing: " + path)
+        relationship = joint_prim.GetRelationship("physics:body1")
+        bodies = relationship.GetTargets() if relationship else []
+        if not bodies:
+            raise RuntimeError("Cannot estimate TCP: no child link on " + path)
+        finger_prim = stage.GetPrimAtPath(str(bodies[0]))
+        if not finger_prim.IsValid():
+            raise RuntimeError("Cannot find finger child body: " + str(bodies[0]))
+
+        cache = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
+        world_range = cache.ComputeWorldBound(finger_prim).ComputeAlignedRange()
+        if world_range.IsEmpty():
+            center = _world_position(str(bodies[0]))
+        else:
+            center = 0.5 * (_vec3(world_range.GetMin()) + _vec3(world_range.GetMax()))
+        if not np.all(np.isfinite(center)):
+            raise RuntimeError("Non-finite finger bound for " + str(bodies[0]))
+        finger_centers.append(center)
+
+    center_world = 0.5 * (finger_centers[0] + finger_centers[1])
+    link7_world = _world_transform(state["tool_body_path"])
+    local_center = link7_world.GetInverse().Transform(Gf.Vec3d(*center_world.tolist()))
+    TOOL_OFFSET_IN_LINK7_M = _vec3(local_center)
+    print("Finger-link center estimate (world m):", tuple(np.round(center_world, 4)))
+    print("Estimated TCP offset in link7 (m):", tuple(np.round(TOOL_OFFSET_IN_LINK7_M, 4)))
+
+
+def _build_jacobian(tool_position):
+    jacobian = np.zeros((6, 7), dtype=float)
+    for index, joint_prim in enumerate(state["joint_prims"]):
+        axis, origin = _joint_world_axis_and_origin(joint_prim)
+        jacobian[:3, index] = np.cross(axis, tool_position - origin)
+        jacobian[3:, index] = axis
+    return jacobian
+
+
+def _table_contains_cube(position):
+    half = CUBE_SIZE_M * 0.5
+    return (
+        state["table_min"][0] + half <= position[0] <= state["table_max"][0] - half
+        and state["table_min"][1] + half <= position[1] <= state["table_max"][1] - half
+        and state["table_max"][2] - 0.025 <= position[2] <= state["table_max"][2] + 0.12
+    )
+
+
+def _configure_gripper_contact_sensors(stage):
+    """Enable PhysX contact reports on each finger rigid body."""
+    from isaacsim.sensors.physics import _sensor
+
+    finger_reports = {}
+    contact_interface = _sensor.acquire_contact_sensor_interface()
+    for joint_name in ("openarm_finger_joint1", "openarm_finger_joint2"):
+        joint_path = ARM_ROOT + "/joints/" + joint_name
+        joint_prim = stage.GetPrimAtPath(joint_path)
+        relationship = joint_prim.GetRelationship("physics:body1") if joint_prim.IsValid() else None
+        body_paths = relationship.GetTargets() if relationship else []
+        if not body_paths:
+            raise RuntimeError("Cannot attach contact sensor; finger joint has no child body: " + joint_path)
+
+        body_path = str(body_paths[0])
+        sensor_path = body_path + "/grasp_contact_sensor"
+        body_prim = stage.GetPrimAtPath(body_path)
+        if not body_prim.IsValid() or not body_prim.HasAPI(UsdPhysics.RigidBodyAPI):
+            raise RuntimeError("Finger child is not a rigid body for contact reporting: " + body_path)
+        # Remove the wrapper-based sensor prim created by the previous version.
+        if stage.GetPrimAtPath(sensor_path).IsValid():
+            stage.RemovePrim(Sdf.Path(sensor_path))
+        PhysxSchema.PhysxContactReportAPI.Apply(body_prim)
+        finger_reports[joint_name] = {"body_path": body_path}
+        print("Finger contact report READY:", body_path)
+
+    state["gripper_contact_sensors"] = finger_reports
+    state["contact_sensor_interface"] = contact_interface
+
+
+def _finger_contacts_cube(joint_name):
+    """Use the current rigid-body contact report to find this finger's cube contact."""
+    entry = state["gripper_contact_sensors"][joint_name]
+    interface = state["contact_sensor_interface"]
+    raw_contacts = interface.get_rigid_body_raw_data(entry["body_path"])
+
+    touching_cube = False
+    other_bodies = []
+    for contact in raw_contacts:
+        body0 = interface.decode_body_name(int(contact["body0"]))
+        body1 = interface.decode_body_name(int(contact["body1"]))
+        if body0 == entry["body_path"]:
+            other_body = body1
+        elif body1 == entry["body_path"]:
+            other_body = body0
+        else:
+            other_body = body0 + " | " + body1
+        other_bodies.append(str(other_body))
+        if other_body == CUBE_PATH or str(other_body).startswith(CUBE_PATH + "/"):
+            touching_cube = True
+
+    return touching_cube, other_bodies
+
+
+def _set_cartesian_phase(name, position, rotation):
+    measured_position, measured_rotation = _tool_pose()
+    state["phase"] = name
+    state["phase_target_position"] = np.asarray(position, dtype=float).copy()
+    state["phase_target_rotation"] = np.asarray(rotation, dtype=float).copy()
+    state["phase_start_position"] = measured_position.copy()
+    state["phase_start_rotation"] = measured_rotation.copy()
+    distance = float(np.linalg.norm(state["phase_target_position"] - measured_position))
+    state["cartesian_segment_duration"] = max(
+        CARTESIAN_MIN_SEGMENT_SECONDS,
+        distance / CARTESIAN_REFERENCE_SPEED_M_S,
+    )
+    state["phase_time"] = 0.0
+    state["stable_frames"] = 0
+    state["last_joint_report_time"] = 0.0
+    state["last_report_time"] = 0.0
+    _sync_joint_trajectory_to_measurement()
+    if name in {"place_approach", "place", "retreat", "return_pregrasp"}:
+        # Keep the tool near its measured grasp orientation while carrying
+        # the cube, avoiding the large wrist rotation seen with a soft weight.
+        state["orientation_weight"] = 0.12
+        state["orientation_tolerance"] = 0.15
+        state["waypoint_timeout"] = PLACE_WAYPOINT_TIMEOUT_SECONDS
+        # The carried cube and wrist geometry make the far table waypoints
+        # converge to about 1 cm in this scene. Accept that residual rather
+        # than timing out while holding the cube over the table.
+        state["position_tolerance"] = 0.015
+    elif name == "release_clearance":
+        state["orientation_weight"] = ROTATION_WEIGHT_M_PER_RAD
+        state["orientation_tolerance"] = ORIENTATION_TOLERANCE_RAD
+        # This short vertical motion only needs enough clearance to free the
+        # gripper; tolerate the observed 9 mm residual instead of timing out.
+        state["position_tolerance"] = 0.012
+        state["waypoint_timeout"] = MAX_WAYPOINT_SECONDS
+    elif name == "lift":
+        # The payload and wrist configuration leave a small Cartesian residual
+        # in this pose. The later cube-lift check independently verifies grasp.
+        state["orientation_weight"] = ROTATION_WEIGHT_M_PER_RAD
+        state["orientation_tolerance"] = 0.20
+        state["position_tolerance"] = 0.020
+        state["waypoint_timeout"] = MAX_WAYPOINT_SECONDS
+    else:
+        state["orientation_weight"] = ROTATION_WEIGHT_M_PER_RAD
+        state["orientation_tolerance"] = ORIENTATION_TOLERANCE_RAD
+        state["position_tolerance"] = POSITION_TOLERANCE_M
+        state["waypoint_timeout"] = MAX_WAYPOINT_SECONDS
+    print("Phase %s Cartesian target (m): %s" % (name, tuple(np.round(position, 4))))
+
+
+def _stop(message):
+    # On abort, replace stale drive targets with the measured pose so an old
+    # command cannot keep moving the arm after this controller unsubscribes.
+    if state["robot"] is not None and state["drives"] is not None:
+        try:
+            current = np.asarray(
+                state["robot"].get_joint_positions(state["joint_indices"]), dtype=float
+            )
+            for value, drive in zip(np.degrees(current), state["drives"]):
+                drive.GetTargetPositionAttr().Set(float(value))
+        except Exception:
+            pass
+    print(message)
+    subscription = state["subscription"]
+    if subscription is not None:
+        subscription.unsubscribe()
+        state["subscription"] = None
+    if getattr(builtins, "_openarm_cartesian_pick_place_subscription", None) is subscription:
+        builtins._openarm_cartesian_pick_place_subscription = None
+    state["finished"] = True
+    state["phase"] = "finished"
+
+
+def _initialize():
+    from isaacsim.core.prims import SingleArticulation
+
+    stage = omni.usd.get_context().get_stage()
+    if stage is None or not stage.GetPrimAtPath(ARM_ROOT).IsValid():
+        raise RuntimeError("OpenArm articulation not found at " + ARM_ROOT)
+
+    robot = SingleArticulation(prim_path=ARM_ROOT, name="openarm_cartesian_pick_place")
+    robot.initialize()
+    if not robot.handles_initialized:
+        raise RuntimeError("PhysX articulation handles are not initialized.")
+    dof_names = list(robot.dof_names)
+    missing = [name for name in JOINT_NAMES + [GRIPPER_NAME] if name not in dof_names]
+    if missing:
+        raise RuntimeError("Missing articulation DOFs: " + ", ".join(missing))
+
+    joint_prims = []
+    drives = []
+    for path in JOINT_PATHS:
+        prim = stage.GetPrimAtPath(path)
+        if not prim.IsValid():
+            raise RuntimeError("Missing arm joint: " + path)
+        drive = UsdPhysics.DriveAPI.Get(prim, "angular")
+        if not drive or not drive.GetTargetPositionAttr().IsValid():
+            raise RuntimeError("Missing angular drive: " + path)
+        joint_prims.append(prim)
+        drives.append(drive)
+
+    gripper_prim = stage.GetPrimAtPath(GRIPPER_PATH)
+    if not gripper_prim.IsValid():
+        raise RuntimeError("Missing gripper joint: " + GRIPPER_PATH)
+    gripper_drive = UsdPhysics.DriveAPI.Get(gripper_prim, "linear")
+    if not gripper_drive or not gripper_drive.GetTargetPositionAttr().IsValid():
+        raise RuntimeError("Missing linear gripper drive: " + GRIPPER_PATH)
+
+    table_prim = stage.GetPrimAtPath(TABLE_PATH)
+    cube_prim = stage.GetPrimAtPath(CUBE_PATH)
+    if not table_prim.IsValid() or not cube_prim.IsValid():
+        raise RuntimeError("Demo table/cube missing; run test/10_GRASP_DEMO_SCENE_CREATED.py first.")
+    if not cube_prim.HasAPI(UsdPhysics.RigidBodyAPI) or not cube_prim.HasAPI(UsdPhysics.CollisionAPI):
+        raise RuntimeError("Demo cube must have rigid-body and collision APIs.")
+
+    if not state["gripper_contact_sensors"]:
+        _configure_gripper_contact_sensors(stage)
+    bbox = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_])
+    table_range = bbox.ComputeWorldBound(table_prim).ComputeAlignedRange()
+    table_min, table_max = table_range.GetMin(), table_range.GetMax()
+
+    child_rel = joint_prims[-1].GetRelationship("physics:body1")
+    child_bodies = child_rel.GetTargets() if child_rel else []
+    if not child_bodies:
+        raise RuntimeError("Joint 7 has no child link (physics:body1).")
+
+    state["robot"] = robot
+    state["joint_indices"] = np.array([dof_names.index(name) for name in JOINT_NAMES], dtype=int)
+    state["gripper_index"] = dof_names.index(GRIPPER_NAME)
+    state["drives"] = drives
+    state["gripper_attr"] = gripper_drive.GetTargetPositionAttr()
+    state["joint_prims"] = joint_prims
+    state["tool_body_path"] = str(child_bodies[0])
+    state["table_min"] = _vec3(table_min)
+    state["table_max"] = _vec3(table_max)
+    state["cube_initial_position"] = _world_position(CUBE_PATH)
+    state["cube_start_z"] = state["cube_initial_position"][2]
+
+    if AUTO_ESTIMATE_TOOL_OFFSET:
+        _estimate_tool_offset_from_fingers(stage)
+
+    current_tcp, _ = _tool_pose()
+    start_clearance = float(np.linalg.norm(current_tcp - state["cube_initial_position"]))
+    print("Current TCP-to-cube distance (m): %.4f" % start_clearance)
+    if start_clearance < MIN_START_TCP_CLEARANCE_M:
+        raise RuntimeError(
+            "Startup blocked: TCP is too close to the cube (%.3f m). Stop the timeline, "
+            "move/reset the arm to HOME or a clear pose, then rerun." % start_clearance
+        )
+
+    actual_deg = np.degrees(np.asarray(robot.get_joint_positions(state["joint_indices"]), dtype=float))
+    _sync_joint_trajectory_to_measurement()
+    print("Measured arm pose at PhysX initialization (deg):", tuple(np.round(actual_deg, 2)))
+    state["align_start_deg"] = actual_deg.copy()
+    state["align_target_deg"] = PREGRASP_DEG.copy()
+    state["phase"] = "startup_settle"
+    state["phase_time"] = 0.0
+    state["stable_frames"] = 0
+    state["last_joint_report_time"] = 0.0
+    gripper_position = np.asarray(robot.get_joint_positions(), dtype=float)[state["gripper_index"]]
+    state["gripper_target_position"] = float(gripper_position)
+    state["gripper_attr"].Set(float(gripper_position))
+    print("Measured gripper position at PhysX initialization (m): %.4f" % gripper_position)
+    # Overwrite any stale target left by a prior run before beginning motion.
+    for value, drive in zip(actual_deg, drives):
+        drive.GetTargetPositionAttr().Set(float(value))
+    print("Preflight: articulation, 7 arm drives, gripper, 2 finger contact reports, table, and dynamic cube READY")
+    print("Joint command limits: max speed=%.2f rad/s max acceleration=%.2f rad/s^2" % (
+        MAX_JOINT_VELOCITY_RAD_S, MAX_JOINT_ACCELERATION_RAD_S2))
+    print("DOF order:", dof_names)
+    print("Tool frame:", state["tool_body_path"], "local TCP offset:", tuple(np.round(TOOL_OFFSET_IN_LINK7_M, 4)))
+    print("Cube start position (m):", tuple(np.round(state["cube_initial_position"], 4)))
+    print("Table bounds (m):", tuple(np.round(state["table_min"], 4)), "to", tuple(np.round(state["table_max"], 4)))
+    print("Startup: holding measured pose until joints settle before smooth PREGRASP alignment")
+    print("Cartesian sequence after alignment: pregrasp -> grasp -> lift -> place approach -> place -> release -> retreat -> return home")
+    print("Aligning to PREGRASP before capturing the Cartesian tool orientation.")
+
+
+def _prepare_cartesian_waypoints():
+    measured_pregrasp_position, pregrasp_rotation = _tool_pose()
+    cube = state["cube_initial_position"]
+    pregrasp_position = cube + np.array([0.0, 0.0, PREGRASP_HEIGHT_M])
+    state["start_position"] = pregrasp_position.copy()
+    state["start_rotation"] = pregrasp_rotation.copy()
+    grasp_position = cube.copy()
+    grasp_position[2] += GRASP_TCP_ABOVE_CUBE_CENTER_M
+    lift_position = pregrasp_position.copy()
+    place_position = np.array(
+        [
+            PLACE_XY_M[0],
+            PLACE_XY_M[1],
+            state["table_max"][2] + CUBE_SIZE_M * 0.5 + GRASP_TCP_ABOVE_CUBE_CENTER_M,
+        ],
+        dtype=float,
+    )
+    place_approach = place_position + np.array([0.0, 0.0, PLACE_APPROACH_HEIGHT_M])
+    state["waypoints"] = {
+        "pregrasp": pregrasp_position.copy(),
+        "grasp": grasp_position,
+        "lift": lift_position,
+        "place_approach": place_approach,
+        "place": place_position,
+        "retreat": place_approach.copy(),
+    }
+    print("Measured PREGRASP seed (m):", tuple(np.round(measured_pregrasp_position, 4)))
+    print("Cartesian pregrasp target (m):", tuple(np.round(pregrasp_position, 4)))
+    print("Seed-to-target offset (m):", tuple(np.round(measured_pregrasp_position - pregrasp_position, 4)))
+    print("TCP grasp height above cube center (m): %.3f" % GRASP_TCP_ABOVE_CUBE_CENTER_M)
+    print("Captured PREGRASP orientation; correcting TCP over cube before descent.")
+    _set_cartesian_phase("pregrasp", pregrasp_position, pregrasp_rotation)
+
+
+def _begin_return_home():
+    state["phase"] = "return_home"
+    state["phase_time"] = 0.0
+    state["stable_frames"] = 0
+    state["last_joint_report_time"] = 0.0
+    actual = np.asarray(state["robot"].get_joint_positions(state["joint_indices"]), dtype=float)
+    _sync_joint_trajectory_to_measurement()
+    state["align_start_deg"] = np.degrees(actual)
+    state["align_target_deg"] = HOME_DEG.copy()
+    print("Retreat complete; returning smoothly to HOME with joint feedback.")
+
+
+def _update_joint_transition():
+    actual_rad = np.asarray(state["robot"].get_joint_positions(state["joint_indices"]), dtype=float)
+    actual = np.degrees(actual_rad)
+    velocity = np.degrees(np.asarray(state["robot"].get_joint_velocities(state["joint_indices"]), dtype=float))
+    duration = ALIGN_PREGRASP_SECONDS
+    progress = min(state["phase_time"] / duration, 1.0)
+    eased = progress * progress * (3.0 - 2.0 * progress)
+    target = state["align_start_deg"] + eased * (state["align_target_deg"] - state["align_start_deg"])
+    if progress >= 1.0:
+        target = state["align_target_deg"]
+    dt = max(float(state["control_dt"]), 1.0e-4)
+    commanded_q = _advance_joint_command(np.radians(target), dt)
+    for value, drive in zip(np.degrees(commanded_q), state["drives"]):
+        drive.GetTargetPositionAttr().Set(float(value))
+
+    error = float(np.max(np.abs(state["align_target_deg"] - actual)))
+    speed = float(np.max(np.abs(velocity)))
+    settled = progress >= 1.0 and error <= JOINT_POSITION_TOLERANCE_DEG and speed <= JOINT_VELOCITY_TOLERANCE_DEG_S
+    state["stable_frames"] = state["stable_frames"] + 1 if settled else 0
+    if state["phase_time"] >= duration and state["phase_time"] - state["last_joint_report_time"] >= 1.0:
+        print("%s feedback: max error=%.3f deg speed=%.3f deg/s stable=%d/%d" % (
+            state["phase"], error, speed, state["stable_frames"], STABLE_FRAMES_REQUIRED))
+        state["last_joint_report_time"] = state["phase_time"]
+
+    if state["stable_frames"] >= STABLE_FRAMES_REQUIRED:
+        if state["phase"] == "align_pregrasp":
+            print("Validated PREGRASP joint pose reached; switching to measured Cartesian waypoints.")
+            _prepare_cartesian_waypoints()
+        else:
+            _set_gripper_target(OPEN_POSITION_M)
+            _stop("===== CARTESIAN PICK/PLACE COMPLETE: cube placed and arm returned HOME =====")
+    elif state["phase_time"] > duration + JOINT_TRANSITION_EXTRA_TIMEOUT_SECONDS:
+        _stop("JOINT TRANSITION TIMEOUT after %.1f s at %s; next task phase was not started." % (
+            duration + JOINT_TRANSITION_EXTRA_TIMEOUT_SECONDS, state["phase"]))
+
+
+def _begin_close():
+    state["phase"] = "close_gripper"
+    state["phase_time"] = 0.0
+    state["gripper_stable_frames"] = 0
+    _set_gripper_target(CLOSE_POSITION_M)
+    print("At grasp Cartesian pose; closing gripper.")
+
+
+def _begin_grasp_contact_check():
+    state["phase"] = "verify_grasp_contact"
+    state["phase_time"] = 0.0
+    state["contact_stable_frames"] = 0
+    state["last_contact_report_time"] = 0.0
+    print("Gripper closed and velocity settled; checking both finger-to-cube contacts.")
+
+
+def _begin_open():
+    state["phase"] = "open_gripper"
+    state["phase_time"] = 0.0
+    state["gripper_stable_frames"] = 0
+    _set_gripper_target(OPEN_POSITION_M)
+    print("At place Cartesian pose; opening gripper.")
+
+
+def _on_waypoint_reached():
+    phase = state["phase"]
+    rotation = state["start_rotation"]
+    points = state["waypoints"]
+    if phase == "pregrasp":
+        _set_cartesian_phase("grasp", points["grasp"], rotation)
+    elif phase == "grasp":
+        tcp_position, _ = _tool_pose()
+        cube_position = _world_position(CUBE_PATH)
+        print("TCP at grasp (m):", tuple(np.round(tcp_position, 4)))
+        print("Cube center at grasp (m):", tuple(np.round(cube_position, 4)))
+        print("TCP-to-cube center offset (m):", tuple(np.round(tcp_position - cube_position, 4)))
+        _begin_close()
+    elif phase == "lift":
+        state["phase"] = "verify_lift"
+        state["phase_time"] = 0.0
+        state["cube_max_lift_z"] = state["cube_start_z"]
+        print("Lift waypoint reached; verifying cube motion.")
+    elif phase == "place_approach":
+        _set_cartesian_phase("place", points["place"], rotation)
+    elif phase == "place":
+        state["phase"] = "place_settle"
+        state["phase_time"] = 0.0
+        print("Place waypoint reached; settling before release.")
+    elif phase == "release_clearance":
+        print("Release clearance reached; confirming gripper opening again.")
+        _begin_open()
+    elif phase == "retreat":
+        _set_cartesian_phase("return_pregrasp", points["pregrasp"], rotation)
+    elif phase == "return_pregrasp":
+        _begin_return_home()
+
+
+def _control_cartesian_waypoint(dt, now):
+    position, rotation = _tool_pose()
+    progress = min(state["phase_time"] / state["cartesian_segment_duration"], 1.0)
+    eased = progress * progress * (3.0 - 2.0 * progress)
+    target_position = state["phase_start_position"] + eased * (
+        state["phase_target_position"] - state["phase_start_position"]
+    )
+    target_rotation = _interpolate_rotation(
+        state["phase_start_rotation"], state["phase_target_rotation"], eased
+    )
+    position_error = target_position - position
+    orientation_error = _rotation_error(target_rotation, rotation)
+    position_norm = float(np.linalg.norm(position_error))
+    orientation_norm = float(np.linalg.norm(orientation_error))
+
+    jacobian = _build_jacobian(position)
+    weighted_jacobian = jacobian.copy()
+    rotation_weight = state["orientation_weight"]
+    weighted_jacobian[3:, :] *= rotation_weight
+    weighted_error = np.concatenate((position_error, rotation_weight * orientation_error))
+    normal = weighted_jacobian @ weighted_jacobian.T + (DAMPING ** 2) * np.eye(6)
+    delta_q = weighted_jacobian.T @ np.linalg.solve(normal, weighted_error)
+    largest = float(np.max(np.abs(delta_q)))
+    if largest > MAX_JOINT_STEP_RAD:
+        delta_q *= MAX_JOINT_STEP_RAD / largest
+
+    actual_q = np.asarray(state["robot"].get_joint_positions(state["joint_indices"]), dtype=float)
+    safe_dt = max(float(dt), 1.0e-4)
+    command_q = state["joint_command_position"]
+    tracking_error = actual_q - command_q
+    # IK returns an incremental correction from the measured pose. Integrate
+    # that correction into the persistent command pose, then gently pull the
+    # command toward the measured pose. Re-anchoring at actual_q every frame
+    # makes the limiter reverse its target whenever PhysX lags the command.
+    desired_q = command_q + delta_q + JOINT_COMMAND_TRACKING_GAIN * tracking_error
+    commanded_q = _advance_joint_command(desired_q, safe_dt)
+    for index, drive in enumerate(state["drives"]):
+        drive.GetTargetPositionAttr().Set(float(np.degrees(commanded_q[index])))
+
+    converged = (
+        progress >= 1.0
+        and
+        position_norm <= state["position_tolerance"]
+        and orientation_norm <= state["orientation_tolerance"]
+    )
+    state["stable_frames"] = state["stable_frames"] + 1 if converged else 0
+    if now - state["last_report_time"] >= 1.0:
+        print("%s feedback: path=%d%% position error=%.4f m (tol %.3f) orientation error=%.4f rad (tol %.3f) stable=%d/%d" % (
+            state["phase"], int(progress * 100.0), position_norm, state["position_tolerance"],
+            orientation_norm, state["orientation_tolerance"],
+            state["stable_frames"], STABLE_FRAMES_REQUIRED))
+        state["last_report_time"] = now
+
+    if state["stable_frames"] >= STABLE_FRAMES_REQUIRED:
+        print("Cartesian waypoint %s reached and settled." % state["phase"])
+        _on_waypoint_reached()
+    elif state["phase_time"] > state["waypoint_timeout"]:
+        _stop("CARTESIAN WAYPOINT TIMEOUT at %s after %.1f s; aborting sequence before next phase." % (
+            state["phase"], state["waypoint_timeout"]))
+
+
+def _update(_event):
+    if state["finished"]:
+        return
+    if not omni.timeline.get_timeline_interface().is_playing():
+        state["last_time"] = time.perf_counter()
+        return
+
+    now = time.perf_counter()
+    previous = state["last_time"]
+    state["last_time"] = now
+    dt = min(max(now - previous, 0.0), 0.05) if previous is not None else 0.0
+    state["control_dt"] = dt
+
+    try:
+        if state["phase"] == "wait_for_play":
+            _initialize()
+            return
+
+        state["phase_time"] += dt
+        phase = state["phase"]
+
+        if phase == "startup_settle":
+            for value, drive in zip(state["align_start_deg"], state["drives"]):
+                drive.GetTargetPositionAttr().Set(float(value))
+            actual = np.asarray(
+                state["robot"].get_joint_positions(state["joint_indices"]), dtype=float
+            )
+            velocity = np.asarray(
+                state["robot"].get_joint_velocities(), dtype=float
+            )[state["joint_indices"]]
+            position_error_deg = np.max(np.abs(np.degrees(actual) - state["align_start_deg"]))
+            speed_deg_s = np.max(np.abs(np.degrees(velocity)))
+            settled = (
+                state["phase_time"] >= STARTUP_HOLD_SECONDS
+                and position_error_deg <= STARTUP_POSITION_TOLERANCE_DEG
+                and speed_deg_s <= STARTUP_VELOCITY_TOLERANCE_DEG_S
+            )
+            state["startup_stable_frames"] = state["startup_stable_frames"] + 1 if settled else 0
+            if state["phase_time"] - state["startup_last_report_time"] >= 0.5:
+                print("Startup settle feedback: max error=%.3f deg speed=%.3f deg/s stable=%d/%d" % (
+                    position_error_deg, speed_deg_s, state["startup_stable_frames"],
+                    STARTUP_STABLE_FRAMES_REQUIRED))
+                state["startup_last_report_time"] = state["phase_time"]
+            if (
+                state["startup_stable_frames"] >= STARTUP_STABLE_FRAMES_REQUIRED
+                or state["phase_time"] >= STARTUP_SETTLE_TIMEOUT_SECONDS
+            ):
+                state["align_start_deg"] = np.degrees(actual)
+                _sync_joint_trajectory_to_measurement()
+                state["phase"] = "align_pregrasp"
+                state["phase_time"] = 0.0
+                state["stable_frames"] = 0
+                state["last_joint_report_time"] = 0.0
+                if state["startup_stable_frames"] >= STARTUP_STABLE_FRAMES_REQUIRED:
+                    print("Startup joints settled; beginning smooth PREGRASP alignment.")
+                else:
+                    print("Startup settle timed out; beginning alignment from latest measured joint pose.")
+            return
+
+        if phase in {"align_pregrasp", "return_home"}:
+            _set_gripper_target(OPEN_POSITION_M)
+            _update_joint_transition()
+            return
+
+        if phase in {"pregrasp", "grasp", "lift", "place_approach", "place", "retreat", "return_pregrasp", "release_clearance"}:
+            _set_gripper_target(CLOSE_POSITION_M if phase in {"lift", "place_approach", "place"} else OPEN_POSITION_M)
+            _control_cartesian_waypoint(dt, now)
+
+        elif phase == "close_gripper":
+            _set_gripper_target(CLOSE_POSITION_M)
+            velocities = np.asarray(state["robot"].get_joint_velocities(), dtype=float)
+            gripper_speed = abs(float(velocities[state["gripper_index"]]))
+            state["gripper_stable_frames"] = state["gripper_stable_frames"] + 1 if gripper_speed <= GRIPPER_VELOCITY_TOL_M_S else 0
+            if state["phase_time"] >= 1.2 and state["gripper_stable_frames"] >= GRIPPER_STABLE_FRAMES:
+                _begin_grasp_contact_check()
+            elif state["phase_time"] > CLOSE_TIMEOUT_SECONDS:
+                _stop("GRIPPER CLOSE TIMEOUT; stopping before lift.")
+
+        elif phase == "verify_grasp_contact":
+            _set_gripper_target(CLOSE_POSITION_M)
+            left_contact, left_paths = _finger_contacts_cube("openarm_finger_joint1")
+            right_contact, right_paths = _finger_contacts_cube("openarm_finger_joint2")
+            both_contact = left_contact and right_contact
+            state["contact_stable_frames"] = state["contact_stable_frames"] + 1 if both_contact else 0
+
+            if now - state["last_contact_report_time"] >= 0.25:
+                print("Grasp contact: finger1=%s finger2=%s stable=%d/%d" % (
+                    left_contact, right_contact, state["contact_stable_frames"],
+                    CONTACT_STABLE_FRAMES_REQUIRED))
+                if left_paths or right_paths:
+                    print("Cube contact bodies:", left_paths + right_paths)
+                state["last_contact_report_time"] = now
+
+            if state["contact_stable_frames"] >= CONTACT_STABLE_FRAMES_REQUIRED:
+                state["cube_start_z"] = _world_position(CUBE_PATH)[2]
+                print("Bilateral finger-to-cube contact confirmed; lifting for secondary grasp check.")
+                _set_cartesian_phase("lift", state["waypoints"]["lift"], state["start_rotation"])
+            elif state["phase_time"] > CONTACT_VERIFY_TIMEOUT_SECONDS:
+                _set_gripper_target(OPEN_POSITION_M)
+                _stop("GRASP CONTACT CHECK FAILED: both fingers did not contact the cube; lift aborted.")
+
+        elif phase == "verify_lift":
+            _set_gripper_target(CLOSE_POSITION_M)
+            cube_z = _world_position(CUBE_PATH)[2]
+            state["cube_max_lift_z"] = max(state["cube_max_lift_z"], cube_z)
+            if state["phase_time"] >= GRASP_VERIFY_SECONDS:
+                lift = state["cube_max_lift_z"] - state["cube_start_z"]
+                held = cube_z - state["cube_start_z"]
+                print("Cube lift verification: max=%.4f m held=%.4f m" % (lift, held))
+                if lift < MIN_CUBE_LIFT_M or held < MIN_CUBE_LIFT_M * 0.5:
+                    _set_gripper_target(OPEN_POSITION_M)
+                    _stop("GRASP VERIFICATION FAILED; transfer aborted.")
+                    return
+                print("Grasp verified by bilateral contact and cube lift; moving to place approach.")
+                _set_cartesian_phase("place_approach", state["waypoints"]["place_approach"], state["start_rotation"])
+
+        elif phase == "place_settle":
+            _set_gripper_target(CLOSE_POSITION_M)
+            if state["phase_time"] >= PLACE_SETTLE_SECONDS:
+                _begin_open()
+
+        elif phase == "open_gripper":
+            _set_gripper_target(OPEN_POSITION_M)
+            positions = np.asarray(state["robot"].get_joint_positions(), dtype=float)
+            velocities = np.asarray(state["robot"].get_joint_velocities(), dtype=float)
+            finger_position = float(positions[state["gripper_index"]])
+            finger_speed = abs(float(velocities[state["gripper_index"]]))
+            opened = abs(finger_position - OPEN_POSITION_M) <= 0.003 and finger_speed <= GRIPPER_VELOCITY_TOL_M_S
+            state["gripper_stable_frames"] = state["gripper_stable_frames"] + 1 if opened else 0
+            if state["gripper_stable_frames"] >= GRIPPER_STABLE_FRAMES:
+                state["phase"] = "verify_release"
+                state["phase_time"] = 0.0
+                state["release_sample"] = None
+                print("Gripper open confirmed; checking cube placement stability.")
+            elif state["phase_time"] > OPEN_TIMEOUT_SECONDS:
+                print("Gripper open timeout diagnostics: target=%.4f m actual=%.4f m error=%.4f m speed=%.4f m/s stable=%d/%d" % (
+                    OPEN_POSITION_M, finger_position, abs(finger_position - OPEN_POSITION_M),
+                    finger_speed, state["gripper_stable_frames"], GRIPPER_STABLE_FRAMES))
+                print("Cube position at open timeout (m):", tuple(np.round(_world_position(CUBE_PATH), 4)))
+                if not state["release_clearance_attempted"]:
+                    state["release_clearance_attempted"] = True
+                    tcp_position, tcp_rotation = _tool_pose()
+                    clearance_target = tcp_position + np.array([0.0, 0.0, RELEASE_CLEARANCE_M])
+                    print("Opening appears obstructed; maintaining OPEN command while raising TCP %.3f m." % RELEASE_CLEARANCE_M)
+                    _set_cartesian_phase("release_clearance", clearance_target, tcp_rotation)
+                else:
+                    _stop("GRIPPER OPEN TIMEOUT after release clearance; arm held safely and retreat prevented.")
+
+        elif phase == "verify_release":
+            _set_gripper_target(OPEN_POSITION_M)
+            cube_position = _world_position(CUBE_PATH)
+            if state["phase_time"] >= RELEASE_SETTLE_SECONDS * 0.5 and state["release_sample"] is None:
+                state["release_sample"] = cube_position.copy()
+            if state["phase_time"] >= RELEASE_SETTLE_SECONDS:
+                drift = float(np.linalg.norm(cube_position - state["release_sample"]))
+                on_table = _table_contains_cube(cube_position)
+                print("Cube after release (m):", tuple(np.round(cube_position, 4)))
+                print("Place verification: on_table=%s drift=%.4f m" % (on_table, drift))
+                if not on_table or drift > MAX_PLACE_DRIFT_M:
+                    _stop("PLACE VERIFICATION FAILED; retreat stopped for inspection.")
+                    return
+                _set_cartesian_phase("retreat", state["waypoints"]["retreat"], state["start_rotation"])
+
+    except Exception as exc:
+        _stop("CARTESIAN PICK/PLACE ERROR: %s" % exc)
+
+
+app = omni.kit.app.get_app()
+try:
+    # Before Play, make drive targets agree with the pose already authored in
+    # the USD joint-state attributes. Do not impose HOME: preserve this scene's
+    # saved initial pose. If no joint-state position exists, keep the authored
+    # drive target as the best available start target and report that fallback.
+    _timeline = omni.timeline.get_timeline_interface()
+    _stage = omni.usd.get_context().get_stage()
+    if _timeline.is_stopped() and _stage is not None:
+        _startup_values = []
+        _startup_sources = []
+        for _path in JOINT_PATHS:
+            _joint_prim = _stage.GetPrimAtPath(_path)
+            if not _joint_prim.IsValid():
+                raise RuntimeError("Missing arm joint during startup preload: " + _path)
+            _state_attr = _joint_prim.GetAttribute("state:angular:physics:position")
+            _value = _state_attr.Get() if _state_attr and _state_attr.HasAuthoredValueOpinion() else None
+            _arm_drive = UsdPhysics.DriveAPI.Get(_joint_prim, "angular")
+            if _value is not None:
+                _startup_sources.append("saved joint state")
+            else:
+                # With no authored PhysX joint state, PhysX starts this DOF at
+                # zero. Do not copy the drive target here: a stale 90-degree
+                # target is exactly what caused joint 4 to swing on Play.
+                _value = 0.0
+                _startup_sources.append("zero initial joint state")
+            _value = float(_value)
+            _startup_values.append(_value)
+
+        # Previous revisions accidentally authored HOME_DEG as the PhysX
+        # initial state. Recognize that exact stale pose and restore the USD
+        # default zero pose so joint 4 does not snap by 90 degrees.
+        if np.allclose(np.asarray(_startup_values), HOME_DEG, atol=1.0e-3):
+            _startup_values = [0.0] * len(JOINT_PATHS)
+            _startup_sources = ["restored zero initial joint state"]
+            print("Detected stale HOME startup override from previous script; restoring zero initial joint pose.")
+
+        for _path, _value in zip(JOINT_PATHS, _startup_values):
+            _joint_prim = _stage.GetPrimAtPath(_path)
+            _joint_state = PhysxSchema.JointStateAPI.Apply(_joint_prim, UsdPhysics.Tokens.angular)
+            _joint_state.CreatePositionAttr(float(_value))
+            _joint_state.CreateVelocityAttr(0.0)
+            _arm_drive = UsdPhysics.DriveAPI.Get(_joint_prim, "angular")
+            if _arm_drive and _arm_drive.GetTargetPositionAttr().IsValid():
+                _arm_drive.GetTargetPositionAttr().Set(float(_value))
+
+        _gripper_prim = _stage.GetPrimAtPath(GRIPPER_PATH)
+        if _gripper_prim.IsValid():
+            _gripper_state_attr = _gripper_prim.GetAttribute("state:linear:physics:position")
+            _gripper_initial = (
+                _gripper_state_attr.Get()
+                if _gripper_state_attr and _gripper_state_attr.HasAuthoredValueOpinion()
+                else None
+            )
+            _gripper_drive = UsdPhysics.DriveAPI.Get(_gripper_prim, "linear")
+            if _gripper_drive and _gripper_drive.GetTargetPositionAttr().IsValid():
+                if _gripper_initial is None:
+                    _gripper_initial = _gripper_drive.GetTargetPositionAttr().Get()
+                if _gripper_initial is not None:
+                    _gripper_drive.GetTargetPositionAttr().Set(float(_gripper_initial))
+                    state["gripper_target_position"] = float(_gripper_initial)
+        print("Startup arm drive targets synchronized to scene initial pose (deg):", tuple(np.round(_startup_values, 3)))
+        print("Startup arm pose source:", ", ".join(sorted(set(_startup_sources))))
+        if _gripper_initial is not None:
+            print("Startup gripper target synchronized to scene initial state (m): %.4f" % float(_gripper_initial))
+except Exception as _gripper_prime_exc:
+    print("Startup arm/gripper preload failed:", _gripper_prime_exc)
+
+try:
+    # Apply contact-report APIs before Play so PhysX sees them when simulation starts.
+    _sensor_stage = omni.usd.get_context().get_stage()
+    if _sensor_stage is not None and _sensor_stage.GetPrimAtPath(ARM_ROOT).IsValid():
+        _configure_gripper_contact_sensors(_sensor_stage)
+except Exception as _sensor_exc:
+    state["contact_sensor_prepare_error"] = str(_sensor_exc)
+    print("Contact report setup deferred until Play:", _sensor_exc)
+
+state["subscription"] = app.get_update_event_stream().create_subscription_to_pop(
+    _update, name="OpenArm_Cartesian_Pick_Place"
+)
+builtins._openarm_cartesian_pick_place_subscription = state["subscription"]
+print("Script loaded. Press Play to run Cartesian pick/place with feedback IK.")
